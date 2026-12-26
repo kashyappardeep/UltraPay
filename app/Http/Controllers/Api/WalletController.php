@@ -3,15 +3,15 @@
 namespace App\Http\Controllers\Api;
 
 use App\Http\Controllers\Controller;
+use App\Models\CoinRate;
 use App\Models\DepositRequest;
 use App\Models\WalletTransaction;
+use App\Services\DepositScanner;
 use App\Services\DepositService;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
-use RuntimeException;
-use App\Models\CoinRate;
-use App\Services\DepositScanner;
 use Illuminate\Support\Facades\Cache;
+use RuntimeException;
 use Throwable;
 
 class WalletController extends Controller
@@ -19,8 +19,8 @@ class WalletController extends Controller
     use ApiResponse;
 
     /** GET /api/wallet  -> balance + last 20 transactions */
-       /** GET /api/wallet  -> balance (ANB + INR + USDT) + last 20 transactions */
-       /** GET /api/wallet  -> balance (ANB + INR) + last 20 transactions */
+    /** GET /api/wallet  -> balance (ANB + INR + USDT) + last 20 transactions */
+    /** GET /api/wallet  -> balance (ANB + INR) + last 20 transactions */
     public function wallet(Request $request): JsonResponse
     {
         $user = $request->user()->fresh();
@@ -38,8 +38,8 @@ class WalletController extends Controller
         return $this->ok('Wallet details.', [
             'balance' => $balance,                                       // ANB
             'balance_inr' => $rate ? $rate->anbToInr($balance) : null,   // ₹
-            'balance_usdt' => $usdtbalance , // USDT
-            'withdrawable' => $withdrawable,  
+            'balance_usdt' => $usdtbalance, // USDT
+            'withdrawable' => $withdrawable,
             'currency' => 'ANB',
             'rate' => $rate?->toApi(),
             'transactions' => $txns,
@@ -49,16 +49,20 @@ class WalletController extends Controller
     /** POST /api/deposit   { "amount": 100 } */
     public function createDeposit(Request $request, DepositService $deposits): JsonResponse
     {
+        if (! $request->user()->fresh()->isKycVerified()) {
+            return $this->fail('KYC verification required. Please complete your KYC before adding funds.', 403);
+        }
+
         $anb = config('ultrapay.anb');
         if (! $anb['company_address'] || ! $anb['token_contract']) {
             return $this->fail('Deposits are currently disabled. Please try again later.', 503);
         }
 
         $data = $request->validate([
-            'amount' => ['required', 'regex:/^\d{1,12}(\.\d{1,2})?$/', 'numeric', 'min:' . $anb['min_deposit']],
+            'amount' => ['required', 'regex:/^\d{1,12}(\.\d{1,2})?$/', 'numeric', 'min:'.$anb['min_deposit']],
         ], [
             'amount.regex' => 'Please enter a valid amount (up to 2 decimal places).',
-            'amount.min' => 'Please deposit a minimum of ' . $anb['min_deposit'] . ' ANB.',
+            'amount.min' => 'Please deposit a minimum of '.$anb['min_deposit'].' ANB.',
         ]);
 
         try {
@@ -76,7 +80,7 @@ class WalletController extends Controller
         );
     }
 
-        /**
+    /**
      * GET /api/deposit/{id}
      * App ise har 5-10 second mein call kare. Payment pending ho to server
      * usi waqt blockchain check karta hai, taaki balance turant add ho.
@@ -99,7 +103,7 @@ class WalletController extends Controller
         }
 
         $message = match ($deposit->displayStatus()) {
-            'completed' => 'Payment received. ' . rtrim(rtrim((string) $deposit->amount_received, '0'), '.') . ' ANB has been added to your balance.',
+            'completed' => 'Payment received. '.rtrim(rtrim((string) $deposit->amount_received, '0'), '.').' ANB has been added to your balance.',
             'timeout' => 'The timer has ended. If you have already sent the payment, it will be added automatically within 24 hours.',
             'expired' => 'This deposit request is now closed.',
             default => 'Waiting for payment. It will be added to your balance within seconds of sending.',

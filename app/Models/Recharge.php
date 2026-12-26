@@ -8,6 +8,7 @@ class Recharge extends Model
 {
     protected $fillable = [
         'order_id',
+        'service',
         'user_id',
         'number',
         'circle_code',
@@ -20,14 +21,18 @@ class Recharge extends Model
         'anb_amount', 
         'anb_rate', 
         'refunded_at',
+        'anb_debited_at',
     ];
 
     protected function casts(): array
     {
         return [
             'amount' => 'decimal:2',
-            'anb_amount' => 'decimal:36,8',
-            'anb_rate' => 'decimal:30,10',
+            // Laravel decimal cast sirf scale leta hai (precision DB column se).
+            'anb_amount' => 'decimal:8',
+            'anb_rate' => 'decimal:10',
+            'refunded_at' => 'datetime',
+            'anb_debited_at' => 'datetime',
         ];
     }
 }

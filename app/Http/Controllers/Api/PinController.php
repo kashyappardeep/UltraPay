@@ -58,20 +58,20 @@ class PinController extends Controller
     }
 
     /**
-     * FORGOT PIN STEP 1:  POST /api/pin/forgot   { "email" }
+     * FORGOT PIN STEP 1:  POST /api/pin/forgot   (Bearer token, body khali)
+     * User Bearer token se identify hota hai; OTP uske email par jaata hai.
      */
     public function forgot(Request $request): JsonResponse
     {
-        $data = $request->validate(['email' => ['required', 'email', 'max:150']]);
-        $email = strtolower(trim($data['email']));
-
-        $user = User::where('email', $email)->first();
+        $user = $request->user();
         if (! $user) {
-            return $this->fail('This email is not registered.', 404);
+            return $this->fail('Please log in again to continue.', 401);
         }
         if (! $user->isActive()) {
             return $this->fail('This account is blocked. Please contact support.', 403);
         }
+
+        $email = strtolower(trim($user->email));
 
         try {
             $expires = $this->otp->send($email, OtpService::PIN_RESET);
@@ -86,22 +86,35 @@ class PinController extends Controller
     }
 
     /**
-     * FORGOT PIN STEP 2:  POST /api/pin/verify-otp   { "email", "otp" }
+     * FORGOT PIN STEP 2:  POST /api/pin/verify-otp
+     * Body: { "otp": "123456" }   (email optional — Bearer token ke user se
+     * verify hota hai; email bhejne par wahi use hota hai)
+     * Response: data.pin_reset_token (10 minute valid)
      */
     public function verifyOtp(Request $request): JsonResponse
     {
         $data = $request->validate([
-            'email' => ['required', 'email', 'max:150'],
+            'email' => ['sometimes', 'nullable', 'email', 'max:150'],
             'otp' => ['required', 'digits:6'],
         ]);
-        $email = strtolower(trim($data['email']));
 
-        if (! User::where('email', $email)->exists()) {
-            return $this->fail('This email is not registered.', 404);
+        if (! empty($data['email'])) {
+            $email = strtolower(trim($data['email']));
+        } elseif ($request->user()?->email) {
+            $email = strtolower(trim($request->user()->email));
+        } else {
+            $email = null;
         }
 
         try {
-            $this->otp->verify($email, OtpService::PIN_RESET, $data['otp']);
+            if ($email !== null) {
+                if (! User::where('email', $email)->exists()) {
+                    return $this->fail('This email is not registered.', 404);
+                }
+                $this->otp->verify($email, OtpService::PIN_RESET, $data['otp']);
+            } else {
+                $email = $this->otp->verifyByCode(OtpService::PIN_RESET, $data['otp']);
+            }
         } catch (OtpException $e) {
             return $this->fail($e->getMessage(), $e->status);
         }
@@ -110,30 +123,33 @@ class PinController extends Controller
         Cache::put(
             'pin_reset_token:' . hash('sha256', $resetToken),
             ['email' => $email],
-            now()->addMinutes(15)
+            now()->addMinutes(10)
         );
 
-        return $this->ok('The OTP is correct. Please set a new PIN.', [
-            'reset_token' => $resetToken,
-            'expires_in_seconds' => 15 * 60,
+        return $this->ok('OTP sahi hai. Ab naya PIN set karein.', [
+            'pin_reset_token' => $resetToken,
+            'expires_in_seconds' => 600,
         ]);
     }
 
     /**
      * FORGOT PIN STEP 3:  POST /api/pin/reset
-     * Body: { "reset_token", "pin", "pin_confirmation" }
+     * Body: { "pin_reset_token", "pin", "pin_confirmation" }
+     * ("reset_token" purane naam ke roop me bhi chalta hai)
      */
     public function reset(Request $request): JsonResponse
     {
         $len = config('ultrapay.pin_length');
         $data = $request->validate([
-            'reset_token' => ['required', 'string'],
+            'pin_reset_token' => ['required_without:reset_token', 'string'],
+            'reset_token' => ['sometimes', 'string'],
             'pin' => ['required', "digits:{$len}", 'confirmed'],
         ], [
             'pin.confirmed' => 'The PINs do not match.',
         ]);
 
-        $cacheKey = 'pin_reset_token:' . hash('sha256', $data['reset_token']);
+        $token = $data['pin_reset_token'] ?? $data['reset_token'] ?? '';
+        $cacheKey = 'pin_reset_token:' . hash('sha256', $token);
         $session = Cache::get($cacheKey);
         $email = is_array($session) ? ($session['email'] ?? null) : null;
         if (! $email) {
@@ -155,7 +171,7 @@ class PinController extends Controller
         Cache::forget($cacheKey);
 
         // Token rehne dete hain: user isi device par naye PIN se unlock karega
-        return $this->ok('PIN reset. Please unlock with your new PIN.');
+        return $this->ok('PIN badal gaya. Ab naye PIN se payment karein.');
     }
 
     /**

@@ -10,3 +10,6 @@ Artisan::command('inspire', function () {
 
 // ANB deposits ka backup scan: app band ho to bhi payment credit ho jaaye.
 Schedule::command('anb:scan-deposits')->everyMinute()->withoutOverlapping();
+
+// Pending recharge ka auto status check: app band ho tab bhi ANB ka hisaab (success par katna) theek ho jaye.
+Schedule::command('recharge:sync-pending')->everyMinute()->withoutOverlapping();

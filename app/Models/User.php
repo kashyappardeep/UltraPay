@@ -3,6 +3,7 @@
 namespace App\Models;
 
 use Illuminate\Database\Eloquent\Factories\HasFactory;
+use Illuminate\Database\Eloquent\Relations\HasOne;
 use Illuminate\Foundation\Auth\User as Authenticatable;
 use Illuminate\Notifications\Notifiable;
 use Illuminate\Support\Str;
@@ -42,10 +43,20 @@ class User extends Authenticatable
         return $this->status === 'active';
     }
 
+    public function isKycVerified(): bool
+    {
+        return $this->kyc_status === 'verified';
+    }
+
+    public function kycVerification(): HasOne
+    {
+        return $this->hasOne(KycVerification::class);
+    }
+
     public static function generateWalletId(): string
     {
         do {
-            $id = 'ultra' . random_int(1000, 999999);
+            $id = 'ultra'.random_int(1000, 999999);
         } while (static::where('wallet_id', $id)->exists());
 
         return $id;

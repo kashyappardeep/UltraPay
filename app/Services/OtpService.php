@@ -85,4 +85,36 @@ class OtpService
 
         $otp->update(['verified_at' => now()]);
     }
+
+    /**
+     * Sirf OTP code se verify — email optional API (POST /api/pin/verify-otp)
+     * ke liye. Sahi ho to verified mark karke uska email wapas deta hai.
+     *
+     * Email nahi pata isliye galat attempt ka hisaab user par nahi chadhta;
+     * route throttle (10/min) + 5 min expiry isi ki protection hai.
+     */
+    public function verifyByCode(string $purpose, string $code): string
+    {
+        $pending = Otp::where('purpose', $purpose)
+            ->whereNull('verified_at')
+            ->where('expires_at', '>', now())
+            ->latest('id')
+            ->get();
+
+        if ($pending->isEmpty()) {
+            throw new OtpException('Please request an OTP first.');
+        }
+
+        $otp = $pending->first(fn (Otp $row) => Hash::check($code, $row->otp));
+        if (! $otp) {
+            throw new OtpException('Incorrect OTP.');
+        }
+        if ($otp->attempts >= config('ultrapay.otp_max_attempts')) {
+            throw new OtpException('Too many failed attempts. Please request a new OTP.', 429);
+        }
+
+        $otp->update(['verified_at' => now()]);
+
+        return $otp->email;
+    }
 }
