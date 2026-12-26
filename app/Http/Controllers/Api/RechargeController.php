@@ -141,9 +141,16 @@ class RechargeController extends Controller
 
         try {
             $response = Http::connectTimeout(10)
-                ->timeout(35)
+                ->timeout(60)
                 ->withOptions(['allow_redirects' => false])
                 ->get(self::RECHARGE_URL, $params);
+
+                Log::info('A1Topup recharge API response', [
+    'order_id' => $data['order_id'],
+    'http_status' => $response->status(),
+    'content_type' => $response->header('Content-Type'),
+    'response_body' => $response->body(),
+]);
         } catch (ConnectionException) {
             // Pata nahi recharge hua ya nahi: ANB ruka rahega, status API se tay hoga
             $this->settle($recharge, 'unknown', [
@@ -154,6 +161,12 @@ class RechargeController extends Controller
         }
 
         $providerData = json_decode($response->body(), true);
+
+        Log::info('A1Topup recharge status response', [
+    'order_id' => $recharge->order_id,
+    'http_status' => $response->status(),
+    'response_body' => $response->body(),
+]);
         if (! $response->successful() || ! is_array($providerData)) {
             $this->settle($recharge, 'unknown', [
                 'provider_message' => 'Provider response could not confirm the transaction status.',
@@ -191,14 +204,18 @@ class RechargeController extends Controller
         if (in_array($recharge->status, ['processing', 'unknown'], true) && $this->credentials()) {
             [$username, $password] = $this->credentials();
             try {
-                $response = Http::connectTimeout(10)->timeout(30)->get(self::STATUS_URL, [
+                $response = Http::connectTimeout(10)->timeout(60)->get(self::STATUS_URL, [
                     'username' => $username,
                     'pwd' => $password,
                     'orderid' => $recharge->order_id,
                     'format' => 'json',
                 ]);
                 $providerData = json_decode($response->body(), true);
-
+                Log::info('A1Topup recharge status response', [
+    'order_id' => $recharge->order_id,
+    'http_status' => $response->status(),
+    'response_body' => $response->body(),
+]);
                 if ($response->successful() && is_array($providerData)) {
                     $status = $this->providerStatus($providerData);
                     $this->settle($recharge, $status, $this->providerFields($providerData, $status));
