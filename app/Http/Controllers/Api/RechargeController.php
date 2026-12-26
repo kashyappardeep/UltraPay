@@ -11,6 +11,7 @@ use Illuminate\Database\QueryException;
 use Illuminate\Http\Client\ConnectionException;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
+use App\Models\RechargeLimitCycle;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Http;
 use Illuminate\Support\Facades\Log;
@@ -28,10 +29,14 @@ use Throwable;
  */
 class RechargeController extends Controller
 {
+
     use ApiResponse;
 
     private const RECHARGE_URL = 'https://business.a1topup.com/recharge/api';
     private const STATUS_URL = 'https://business.a1topup.com/recharge/status';
+
+    private const RECHARGE_LIMIT_PAISE = 100000; // ₹1000
+    private const RECHARGE_CYCLE_DAYS = 30;
 
     /** POST /api/recharge */
     public function store(Request $request): JsonResponse
@@ -78,7 +83,39 @@ class RechargeController extends Controller
 
                 $userId = $request->user()->id;
 
-                // Balance check + rokna EK query mein (race-safe)
+                // User row lock: ek user ki simultaneous recharge requests serialize hongi.
+                User::whereKey($userId)->lockForUpdate()->firstOrFail();
+
+                // User ka latest 30-day cycle lock karke load karo.
+                $cycle = RechargeLimitCycle::where('user_id', $userId)
+                    ->orderByDesc('id')
+                    ->lockForUpdate()
+                    ->first();
+
+                $now = now();
+
+                // Pehla cycle ya pichhla cycle expire ho gaya ho to naya cycle.
+                if (! $cycle || $now->greaterThanOrEqualTo($cycle->cycle_ends_at)) {
+                    $cycle = RechargeLimitCycle::create([
+                        'user_id' => $userId,
+                        'cycle_started_at' => $now,
+                        'cycle_ends_at' => $now->copy()->addDays(self::RECHARGE_CYCLE_DAYS),
+                        'limit_paise' => self::RECHARGE_LIMIT_PAISE,
+                        'used_paise' => 0,
+                    ]);
+                }
+
+                $requestedPaise = $this->inrToPaise((string) $data['amount']);
+                $remainingPaise = max(
+                    0,
+                    (int) $cycle->limit_paise - (int) $cycle->used_paise
+                );
+
+                if ($requestedPaise > $remainingPaise) {
+                    throw new RuntimeException('RECHARGE_LIMIT_EXCEEDED');
+                }
+
+                // ANB balance check + deduction.
                 $updated = User::whereKey($userId)
                     ->where('balance', '>=', $anbAmount)
                     ->update(['balance' => DB::raw('balance - ' . $anbAmount)]);
@@ -87,18 +124,46 @@ class RechargeController extends Controller
                     throw new RuntimeException('INSUFFICIENT_BALANCE');
                 }
 
+                // Requested recharge amount ko cycle mein reserve karo.
+                $cycle->increment('used_paise', $requestedPaise);
+
                 return Recharge::create([
                     ...$data,
                     'user_id' => $userId,
+                    'recharge_limit_cycle_id' => $cycle->id,
                     'status' => 'processing',
                     'anb_amount' => $anbAmount,
                     'anb_rate' => $inrRate,
                 ]);
             });
         } catch (RuntimeException $e) {
+            if ($e->getMessage() === 'RECHARGE_LIMIT_EXCEEDED') {
+                $cycle = RechargeLimitCycle::where('user_id', $request->user()->id)
+                    ->orderByDesc('id')
+                    ->first();
+
+                $remainingPaise = $cycle
+                    ? max(0, (int) $cycle->limit_paise - (int) $cycle->used_paise)
+                    : self::RECHARGE_LIMIT_PAISE;
+
+                return response()->json([
+                    'success' => false,
+                    'message' => 'Your 30-day recharge limit of Rs. 1000 has been reached or is insufficient for this recharge.',
+                    'data' => [
+                        'limit' => self::RECHARGE_LIMIT_PAISE / 100,
+                        'used' => $cycle ? (int) $cycle->used_paise / 100 : 0,
+                        'remaining' => $remainingPaise / 100,
+                        'cycle_started_at' => $cycle?->cycle_started_at,
+                        'cycle_ends_at' => $cycle?->cycle_ends_at,
+                        'currency' => 'INR',
+                    ],
+                ], 422);
+            }
+
             if ($e->getMessage() !== 'INSUFFICIENT_BALANCE') {
                 throw $e;
             }
+
             $balance = (string) $request->user()->fresh()->getRawOriginal('balance');
 
             return response()->json([
@@ -274,6 +339,26 @@ class RechargeController extends Controller
                         'balance' => DB::raw('balance + ' . $anb),
                     ]);
 
+                    // Failed recharge ki reserved INR limit release karo.
+                    if ($r->recharge_limit_cycle_id) {
+                        $cycle = RechargeLimitCycle::whereKey(
+                            $r->recharge_limit_cycle_id
+                        )->lockForUpdate()->first();
+
+                        if ($cycle) {
+                            $refundPaise = $this->inrToPaise(
+                                (string) $r->getRawOriginal('amount')
+                            );
+
+                            $cycle->update([
+                                'used_paise' => max(
+                                    0,
+                                    (int) $cycle->used_paise - $refundPaise
+                                ),
+                            ]);
+                        }
+                    }
+
                     $r->update(['status' => 'failed', 'refunded_at' => now()] + $fields);
                 } else {
                     $r->update(['status' => $status === 'processing' ? 'processing' : 'unknown'] + $fields);
@@ -443,4 +528,16 @@ class RechargeController extends Controller
 
         return null;
     }
+
+    private function inrToPaise(string $amount): int
+{
+    [$whole, $fraction] = array_pad(
+        explode('.', $amount, 2),
+        2,
+        ''
+    );
+
+    return ((int) $whole * 100)
+        + (int) str_pad($fraction, 2, '0');
+}
 }
